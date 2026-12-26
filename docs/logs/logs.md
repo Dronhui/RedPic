@@ -78,7 +78,7 @@
 | 机制 | 实现 | 收益 |
 | :---: | :--- | :--- |
 | 相似度阈值 | `SIMILARITY_THRESHOLD = 0.48` | 低于阈值的文档直接丢弃 |
-| 内容去重 | `stream().map(Document::getText).distinct()` | 避免重复史料浪费 token |
+| 内容去重 | `LinkedHashMap.putIfAbsent`（按文档文本去重保序） | 避免重复史料浪费 token，同时保留证据元数据 |
 | 空结果兜底 | `docs.isEmpty()` 返回空串 | 触发防幻觉拒答话术 |
 | 可观测日志 | 打印意图/配额/每条文档 score | 便于排查召回质量 |
 

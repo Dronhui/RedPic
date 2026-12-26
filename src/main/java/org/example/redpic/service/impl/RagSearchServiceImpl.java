@@ -1,4 +1,6 @@
 package org.example.redpic.service.impl;
+import org.example.redpic.dto.EvidenceInfo;
+import org.example.redpic.dto.RagSearchResult;
 import org.example.redpic.service.RagSearchService;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
@@ -7,7 +9,12 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Service
@@ -15,7 +22,9 @@ public class RagSearchServiceImpl implements RagSearchService {
     private final VectorStore heroesVectorStore;
     private final VectorStore sitesVectorStore;
     private final VectorStore storiesVectorStore;
-    private static final double SIMILARITY_THRESHOLD = 0.48                             ;
+    private static final double SIMILARITY_THRESHOLD = 0.48;
+    private static final int PREVIEW_LEN = 60;
+
     public RagSearchServiceImpl(@Qualifier("heroesVectorStore") VectorStore heroesVectorStore,
                                 @Qualifier("sitesVectorStore") VectorStore sitesVectorStore,
                                 @Qualifier("storiesVectorStore") VectorStore storiesVectorStore) {
@@ -25,8 +34,11 @@ public class RagSearchServiceImpl implements RagSearchService {
 
     }
 
+    /** 检索命中的文档及其所属分类，用于生成证据元数据。 */
+    private record SearchHit(String category, Document doc) {}
+
     @Override
-    public String searchDocuments(String query, List<String> intentList, boolean fallback) {
+    public RagSearchResult searchDocuments(String query, List<String> intentList, boolean fallback) {
         int totalTopK = 6;
         System.out.println("\n=================== 🚦 检索路由日志 ===================");
         System.out.println("重写后检索词：" + query + " | 大模型意图：" + intentList + " | 是否降级：" + fallback);
@@ -115,27 +127,79 @@ public class RagSearchServiceImpl implements RagSearchService {
         System.out.println("动态配额分配->将领："+qHeroes+"->遗址："+qSites+"->故事："+qStories);
         System.out.println("====================================");
 
-       List<Document> docs = new ArrayList<>();
-       docs.addAll(heroesVectorStore.similaritySearch(SearchRequest.builder().query(query).topK(qHeroes).similarityThreshold(SIMILARITY_THRESHOLD).build()));
-       docs.addAll(sitesVectorStore.similaritySearch(SearchRequest.builder().query(query).topK(qSites).similarityThreshold(SIMILARITY_THRESHOLD).build()));
-       docs.addAll(storiesVectorStore.similaritySearch(SearchRequest.builder().query(query).topK(qStories).similarityThreshold(SIMILARITY_THRESHOLD).build()));
+        List<SearchHit> hits = new ArrayList<>();
+        for (Document d : heroesVectorStore.similaritySearch(SearchRequest.builder().query(query).topK(qHeroes).similarityThreshold(SIMILARITY_THRESHOLD).build())) {
+            hits.add(new SearchHit("heroes", d));
+        }
+        for (Document d : sitesVectorStore.similaritySearch(SearchRequest.builder().query(query).topK(qSites).similarityThreshold(SIMILARITY_THRESHOLD).build())) {
+            hits.add(new SearchHit("sites", d));
+        }
+        for (Document d : storiesVectorStore.similaritySearch(SearchRequest.builder().query(query).topK(qStories).similarityThreshold(SIMILARITY_THRESHOLD).build())) {
+            hits.add(new SearchHit("stories", d));
+        }
 
-        docs.forEach(d -> {
-            String t = d.getText();
+        hits.forEach(h -> {
+            String t = h.doc.getText();
             String preview = t.length() > 30 ? t.substring(0, 30) : t;
-            System.out.println("📄 score=" + d.getScore() + " | " + preview.replace("\n", " ") + "...");
+            System.out.println("📄 score=" + h.doc.getScore() + " | " + preview.replace("\n", " ") + "...");
         });
 
-       if (docs.isEmpty()) {
+       if (hits.isEmpty()) {
            System.out.println("⚠️ 警告：未检索到任何相关文档，触发防幻觉兜底！");
-           return "";
+           return new RagSearchResult("", List.of());
        }
-        List<String> distinctTexts=docs.stream().map(Document::getText)
-               .distinct()
-               .collect(Collectors.toList());
-        System.out.println("✂️ 去重后喂给大模型的文档数：" + distinctTexts.size());
-        System.out.println("=======================================================\n");
-        return String.join("\n", distinctTexts);
 
+        // 去重：与「喂给大模型的文档」保持一致，重复文本只保留一条证据
+        Map<String, SearchHit> distinct = new LinkedHashMap<>();
+        for (SearchHit h : hits) {
+            distinct.putIfAbsent(h.doc.getText(), h);
+        }
+        List<String> distinctTexts = new ArrayList<>(distinct.keySet());
+        List<EvidenceInfo> evidences = distinct.values().stream()
+                .map(h -> buildEvidence(h.category, h.doc))
+                .collect(Collectors.toList());
+
+        System.out.println("✂️ 去重后喂给大模型的文档数：" + distinctTexts.size());
+        System.out.println("🔖 本轮绑定证据数：" + evidences.size());
+        System.out.println("=======================================================\n");
+        return new RagSearchResult(String.join("\n", distinctTexts), evidences);
+    }
+
+    private EvidenceInfo buildEvidence(String category, Document doc) {
+        String text = doc.getText();
+        String chapter = extractChapter(text);
+        String bookName = switch (category) {
+            case "heroes" -> "将帅档案";
+            case "sites" -> "旧址图鉴";
+            case "stories" -> "历史纪要";
+            default -> "史料";
+        };
+        String fileName = switch (category) {
+            case "heroes" -> "gannan_generals.txt";
+            case "sites" -> "gannan_sites.txt";
+            case "stories" -> "gannan_stories.txt";
+            default -> "";
+        };
+        String preview = (text != null && text.length() > PREVIEW_LEN) ? text.substring(0, PREVIEW_LEN) : text;
+        return new EvidenceInfo(
+                UUID.randomUUID().toString(),
+                category,
+                bookName,
+                fileName,
+                chapter,
+                null,
+                text,
+                preview,
+                doc.getScore(),
+                doc.getId()
+        );
+    }
+
+    private String extractChapter(String text) {
+        if (text == null) {
+            return null;
+        }
+        Matcher m = Pattern.compile("【([^】]{1,40})】").matcher(text);
+        return m.find() ? m.group(1).trim() : null;
     }
 }

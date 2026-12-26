@@ -1,7 +1,9 @@
 package org.example.redpic.service;
 
+import org.example.redpic.dto.RagSearchResult;
+
 import java.util.List;
 
 public interface RagSearchService {
- public String searchDocuments(String query, List<String> intentList, boolean fallback);
+ RagSearchResult searchDocuments(String query, List<String> intentList, boolean fallback);
 }

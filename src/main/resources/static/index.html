@@ -1311,6 +1311,50 @@
     0%, 100% { transform: translateY(0) rotateY(0); box-shadow: 0 2px 6px rgba(94, 15, 15, 0.2), 2px 0 0 #2a1208, 4px 0 0 #2a1208, 6px 0 12px rgba(0,0,0,0.25); }
     50% { transform: translateY(-14px) rotateY(-8deg); box-shadow: 0 18px 40px rgba(94, 15, 15, 0.5), 2px 0 0 #2a1208, 4px 0 0 #2a1208, 6px 0 20px rgba(0,0,0,0.4), 0 0 0 3px rgba(255, 215, 0, 0.6); }
   }
+
+  /* ============ 溯源来源面板（多证据/多本书） ============ */
+  .trace-panel-overlay {
+    position: fixed; inset: 0;
+    background: rgba(30, 8, 8, 0.45);
+    backdrop-filter: blur(5px);
+    z-index: 70;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .trace-panel {
+    width: min(480px, 92vw);
+    max-height: 76vh;
+    background: linear-gradient(180deg, #fff9ed, #fdf3dc);
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--border-soft);
+    box-shadow: 0 20px 60px rgba(94, 15, 15, 0.35);
+    overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .trace-panel-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 20px;
+    background: linear-gradient(135deg, var(--red-primary), var(--red-deep));
+    color: #fff; font-size: 14px; font-weight: 800; letter-spacing: 2px;
+  }
+  .trace-panel-close {
+    width: 28px; height: 28px; border-radius: 8px;
+    background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.3);
+    color: #fff; cursor: pointer; font-size: 14px;
+    transition: all 0.2s;
+  }
+  .trace-panel-close:hover { background: rgba(255,255,255,0.3); transform: scale(1.05); }
+  .trace-panel-list { overflow-y: auto; padding: 10px; }
+  .trace-panel-item {
+    padding: 12px 14px;
+    border-radius: 10px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: all 0.2s;
+  }
+  .trace-panel-item:hover { background: rgba(139, 26, 26, 0.06); border-color: var(--red-primary); }
+  .trace-panel-item-title { font-size: 14px; font-weight: 800; color: var(--red-primary); }
+  .trace-panel-item-sub { font-size: 12px; color: var(--text-body); margin-top: 4px; line-height: 1.6; }
+  .trace-panel-item-score { font-size: 11px; color: var(--text-muted); margin-top: 4px; }
 </style>
 </head>
 <body class="sidebar-collapsed">
@@ -2237,6 +2281,18 @@
   }
 
   /* ================= 发送消息 ================= */
+  function parseAnswerIdMarker(text) {
+    const t = (text || '').trim();
+    if (t.indexOf('"type":"answerId"') === -1 && t.indexOf('"type": "answerId"') === -1) return null;
+    try {
+      const j = JSON.parse(t);
+      if (j && j.type === 'answerId' && j.answerId) {
+        return { answerId: String(j.answerId), hasEvidence: !!j.hasEvidence };
+      }
+    } catch (e) {}
+    return null;
+  }
+
   async function sendMessage(){
     const question = textInput.value.trim();
     if (!question && !selectedFile) { textInput.focus(); return; }
@@ -2301,6 +2357,16 @@
 
       await parseSSE(reader, (text) => {
         removeCursor();
+        const marker = parseAnswerIdMarker(text);
+        if (marker) {
+          // 后端在本轮回答前下发的 answerId 标记，不渲染为正文
+          if (bubble.parentElement) {
+            bubble.parentElement.dataset.answerId = marker.answerId;
+            bubble.parentElement.dataset.hasEvidence = marker.hasEvidence ? 'true' : 'false';
+          }
+          addCursor(bubble);
+          return;
+        }
         bubble.appendChild(document.createTextNode(text));
         addCursor(bubble);
         chatLog.scrollTop = chatLog.scrollHeight;
@@ -2516,49 +2582,80 @@
     return null;
   }
 
-  function findUserQuestionBefore(msgEl) {
-    const userMsg = findUserMsgBefore(msgEl);
-    if (!userMsg) return '';
-    const b = userMsg.querySelector('.bubble');
-    return b ? b.textContent.trim() : '';
-  }
-
-  function normalizeTraceQuery(q) {
-    if (!q) return '';
-    return q.replace(/\[图片\]/g, '').replace(/\s+/g, ' ').trim();
-  }
-
-  function extractTraceQueryFromAnswer(ans) {
-    if (!ans) return '';
-    const m = /【[^】]{2,40}】|《[^》]{2,40}》/.exec(ans);
-    if (m) return m[0].replace(/[【】《》]/g, '');
-    return normalizeTraceQuery(ans).slice(0, 150);
-  }
-
   async function doTrace(msgEl, btn) {
-    let query = normalizeTraceQuery(findUserQuestionBefore(msgEl));
-    if (!query) {
-      const b = msgEl.querySelector('.bubble');
-      const ans = b ? b.textContent.trim() : '';
-      query = extractTraceQueryFromAnswer(ans);
-    }
-    if (!query) { toast('未找到可溯源的问题', 'error'); return; }
+    const answerId = msgEl.dataset.answerId;
+    if (!answerId) { toast('本轮回答暂无可溯源记录', 'info'); return; }
 
     btn.disabled = true;
     const oldHtml = btn.innerHTML;
     btn.innerHTML = '溯源中...';
     try {
-      const list = await $api.get(TRACE_API + '?query=' + encodeURIComponent(query));
-      if (!list || !list.length) { toast('未检索到可溯源的史料依据', 'info'); return; }
-      const top = list[0];
-      openReader(top.fileName, top.snippet);
-      flashShelfBook(top.fileName);
+      const data = await $api.get(TRACE_API + '?answerId=' + encodeURIComponent(answerId));
+      const list = (data && data.evidenceList) || [];
+      if (!list.length) { toast('本轮未检索到可溯源的史料依据', 'info'); return; }
+      openTraceEvidences(list);
     } catch (e) {
       toast(e.message || '溯源失败', 'error');
     } finally {
       btn.disabled = false;
       btn.innerHTML = oldHtml;
     }
+  }
+
+  /* 打开本轮多条/多本书证据：闪动所有书籍，展示来源列表，默认定位第一条 */
+  function openTraceEvidences(list) {
+    const seenBooks = new Set();
+    list.forEach(ev => {
+      if (ev.fileName && !seenBooks.has(ev.fileName)) {
+        seenBooks.add(ev.fileName);
+        flashShelfBook(ev.fileName);
+      }
+    });
+
+    if (list.length === 1) {
+      openReader(list[0].fileName, list[0].snippet);
+      return;
+    }
+
+    showTracePanel(list);
+    if (list[0] && list[0].fileName) {
+      openReader(list[0].fileName, list[0].snippet);
+    }
+  }
+
+  function showTracePanel(list) {
+    closeTracePanel();
+    const overlay = document.createElement('div');
+    overlay.className = 'trace-panel-overlay';
+    const panel = document.createElement('div');
+    panel.className = 'trace-panel';
+    panel.innerHTML = '<div class="trace-panel-head"><span>溯源来源 · ' + list.length + ' 条</span><button class="trace-panel-close" type="button">✕</button></div>'
+      + '<div class="trace-panel-list"></div>';
+    const listEl = panel.querySelector('.trace-panel-list');
+    list.forEach(ev => {
+      const item = document.createElement('div');
+      item.className = 'trace-panel-item';
+      const bookName = ev.bookName || ev.fileName || '史料';
+      const chapter = ev.chapter ? (' · ' + escapeHtml(ev.chapter)) : '';
+      const score = (ev.score != null) ? ('　相似度 ' + Number(ev.score).toFixed(2)) : '';
+      item.innerHTML = '<div class="trace-panel-item-title">' + escapeHtml(bookName) + chapter + '</div>'
+        + '<div class="trace-panel-item-sub">' + escapeHtml((ev.preview || ev.snippet || '').replace(/\s+/g, ' ').slice(0, 50)) + '</div>'
+        + '<div class="trace-panel-item-score">' + score + '</div>';
+      item.addEventListener('click', () => {
+        if (ev.fileName) { openReader(ev.fileName, ev.snippet); flashShelfBook(ev.fileName); }
+        closeTracePanel();
+      });
+      listEl.appendChild(item);
+    });
+    panel.querySelector('.trace-panel-close').addEventListener('click', closeTracePanel);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) closeTracePanel(); });
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
+  }
+
+  function closeTracePanel() {
+    const overlay = document.querySelector('.trace-panel-overlay');
+    if (overlay) overlay.remove();
   }
 
   function isPlaceholderOrError(text) {
@@ -2604,6 +2701,10 @@
       if (!userMsg) return;
       // 这一轮未开启史料库（RAG），回答不基于史料，不提供溯源
       if (userMsg.dataset.useRag === 'false') return;
+      // 本轮后端未绑定任何 RAG 证据（检索失败/未命中），不提供溯源入口
+      if (msgEl.dataset.hasEvidence !== 'true') return;
+      // 被打断的回答：证据可能未完成绑定，不提供溯源入口
+      if (bubble.querySelector('.interrupted-tag')) return;
       const txt = bubble.textContent.trim();
       if (!txt || isPlaceholderOrError(txt)) return;
       const btn = document.createElement('button');

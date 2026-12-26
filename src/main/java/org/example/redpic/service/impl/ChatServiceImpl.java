@@ -1,8 +1,11 @@
 package org.example.redpic.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import org.example.redpic.dto.EvidenceInfo;
+import org.example.redpic.dto.RagSearchResult;
 import org.example.redpic.entity.ChatHistory;
 import org.example.redpic.exception.BizException;
 import org.example.redpic.mapper.ChatHistoryMapper;
+import org.example.redpic.repository.TraceEvidenceRepository;
 import org.example.redpic.service.ChatService;
 import org.example.redpic.service.RagSearchService;
 import org.example.redpic.service.VisionService;
@@ -35,11 +38,13 @@ public class ChatServiceImpl implements ChatService {
         private final Map<String,String> ragPersonMap = new HashMap<>();
         private final String rewritePrompt;
         private final ChatHistoryMapper chatHistoryMapper;
+        private final TraceEvidenceRepository traceEvidenceRepository;
 
         public ChatServiceImpl(VisionService visionService, RagSearchService ragSearchService
                 , @Qualifier("memoryChatClient") ChatClient memoryChatClient, ChatHistoryMapper chatHistoryMapper
                 , @Qualifier("rewriteChatClient") ChatClient rewriteChatClient
                 , @Qualifier("aiChatMemory") MessageWindowChatMemory aiChatMemory
+                , TraceEvidenceRepository traceEvidenceRepository
         ) {
             this.aiChatMemory = aiChatMemory;
             this.memoryChatClient = memoryChatClient;
@@ -47,6 +52,7 @@ public class ChatServiceImpl implements ChatService {
             this.visionService = visionService;
             this.chatHistoryMapper = chatHistoryMapper;
             this.rewriteChatClient = rewriteChatClient;
+            this.traceEvidenceRepository = traceEvidenceRepository;
 
             try {
                 chatPersonMap.put("default",new String(new ClassPathResource("prompts/default.st").getInputStream().readAllBytes(),"UTF-8"));
@@ -69,6 +75,8 @@ public class ChatServiceImpl implements ChatService {
         public Flux<String> chat(MultipartFile image, String question, boolean useRag, String type, String sessionId) {
             String finalSessionId = (sessionId==null||sessionId.isBlank())? UUID.randomUUID().toString():sessionId;
             String currentUserId = cn.dev33.satoken.stp.StpUtil.getLoginIdAsString();
+            // 每次请求独立的 answerId，作为本轮回答与 RAG 证据的绑定标识
+            String answerId = UUID.randomUUID().toString().replace("-", "");
             String rawQuestion = (question == null) ? "" : question.trim();
             String imageEntity = null;
             if(image!=null&&!image.isEmpty()){
@@ -97,6 +105,7 @@ public class ChatServiceImpl implements ChatService {
              System.out.println("用户问题重写后："+finalQuestionRewrite);
 
             String finalSystemPrompt;
+            List<EvidenceInfo> evidenceList = List.of();
             if(useRag){
                 String historyText = buildRecentHistory(finalSessionId, 3);
                 String rewrite = rewritePrompt
@@ -108,9 +117,13 @@ public class ChatServiceImpl implements ChatService {
                 System.out.println("用户问题重写后：" + result.query + " | 意图：" + result.intentList
                         + " | 解析层级：" + result.parseLevel + " | 触发降级：" + result.fallback);
 
-                String docs = ragSearchService.searchDocuments(result.query, result.intentList, result.fallback);
+                RagSearchResult ragResult = ragSearchService.searchDocuments(result.query, result.intentList, result.fallback);
+                String docs = ragResult.docsText();
+                evidenceList = ragResult.evidences();
                 if(docs==null||docs.isEmpty()){
                     docs = "此问题本地知识库未收入";
+                    // 检索失败/未命中：不伪造溯源记录
+                    evidenceList = List.of();
                 }
                 String pathPrompt = ragPersonMap.getOrDefault(type, ragPersonMap.get("default"));
                 finalSystemPrompt = pathPrompt.replace("{docs}",docs);
@@ -123,13 +136,22 @@ public class ChatServiceImpl implements ChatService {
 
             StringBuilder fullAiResponse = new StringBuilder();
 
-             return memoryChatClient.prompt().system(finalSystemPrompt).
+            // 先下发 answerId 标记（含 hasEvidence），前端据此绑定本轮回答与溯源
+            String marker = "{\"type\":\"answerId\",\"answerId\":\"" + answerId + "\",\"hasEvidence\":" + (!evidenceList.isEmpty()) + "}";
+            Flux<String> answerIdMarker = Flux.just(marker);
+
+            final List<EvidenceInfo> boundEvidences = evidenceList;
+
+            Flux<String> answerStream = memoryChatClient.prompt().system(finalSystemPrompt).
                     user(finalQuestionRewrite).advisors(a->a.param(ChatMemory.CONVERSATION_ID,finalSessionId))
                     .stream().content().map(a->{
                         fullAiResponse.append(a);
                         return a.replace("\r","")
                                 .replace("\t","");
-                    }).doOnComplete(()->{
+                    });
+
+            return Flux.concat(answerIdMarker, answerStream)
+                    .doOnComplete(()->{
                          try {
                              String finalAnswer = fullAiResponse.toString().trim();
                              ChatHistory chatHistory = new ChatHistory();
@@ -142,6 +164,11 @@ public class ChatServiceImpl implements ChatService {
                              System.out.println("聊天记录成功存入数据库");
                          } catch (Exception e) {
                              System.err.println("聊天记录存入数据库失败："+e.getMessage());
+                         }
+                         // 只有本轮确实使用了 RAG 证据，才绑定溯源记录；SSE 中途失败不会走到这里
+                         if (useRag && !boundEvidences.isEmpty()) {
+                             traceEvidenceRepository.save(currentUserId, answerId, boundEvidences);
+                             System.out.println("🔖 本轮证据已绑定 answerId=" + answerId + "，共 " + boundEvidences.size() + " 条");
                          }
                      });
 
