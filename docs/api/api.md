@@ -81,3 +81,4 @@
 > - 🖥️ [前端功能展示](../ui/ui.md)
 > - 🧠 [多轮记忆与指代消解](../memory/memory.md)
 > - 🛡️ [RAG 动态路由测试](../logs/logs.md)
+> - 🔍 [一键溯源](../trace/trace.md)

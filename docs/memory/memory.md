@@ -119,3 +119,4 @@ return dtos.stream().map(dto -> {
 > - 🖥️ [前端功能展示](../ui/ui.md)
 > - 🛡️ [RAG 动态路由测试](../logs/logs.md)
 > - 🔐 [接口安全测试](../api/api.md)
+> - 🔍 [一键溯源](../trace/trace.md)

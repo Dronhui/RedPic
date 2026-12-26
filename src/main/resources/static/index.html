@@ -1274,6 +1274,43 @@
     .reader-body { padding: 20px 18px; }
     .reader-text { font-size: 13px; }
   }
+
+  /* ============ 一键溯源 ============ */
+  .trace-btn {
+    display: block;
+    margin-top: 10px;
+    padding: 5px 14px;
+    border: 1.5px solid var(--red-primary);
+    border-radius: 18px;
+    background: rgba(139, 26, 26, 0.06);
+    color: var(--red-primary);
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    letter-spacing: 1px;
+    font-family: inherit;
+  }
+  .trace-btn:hover { background: var(--red-primary); color: #fff; box-shadow: 0 3px 10px rgba(139, 26, 26, 0.3); }
+  .trace-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .reader-text .trace-highlight {
+    background: linear-gradient(180deg, rgba(255, 215, 0, 0.6), rgba(255, 180, 0, 0.35));
+    border-radius: 3px;
+    padding: 1px 2px;
+    box-shadow: 0 0 0 1px rgba(139, 26, 26, 0.35);
+    animation: tracePulse 1.6s ease-in-out 2;
+  }
+  @keyframes tracePulse {
+    0%, 100% { box-shadow: 0 0 0 1px rgba(139, 26, 26, 0.35); }
+    50% { box-shadow: 0 0 0 4px rgba(255, 180, 0, 0.45); }
+  }
+  .shelf-book.trace-flash {
+    animation: shelfFlash 1.4s ease-in-out 2;
+  }
+  @keyframes shelfFlash {
+    0%, 100% { transform: translateY(0) rotateY(0); box-shadow: 0 2px 6px rgba(94, 15, 15, 0.2), 2px 0 0 #2a1208, 4px 0 0 #2a1208, 6px 0 12px rgba(0,0,0,0.25); }
+    50% { transform: translateY(-14px) rotateY(-8deg); box-shadow: 0 18px 40px rgba(94, 15, 15, 0.5), 2px 0 0 #2a1208, 4px 0 0 #2a1208, 6px 0 20px rgba(0,0,0,0.4), 0 0 0 3px rgba(255, 215, 0, 0.6); }
+  }
 </style>
 </head>
 <body class="sidebar-collapsed">
@@ -1447,7 +1484,7 @@
       <input type="file" id="imageInput" accept="image/*" />
     </div>
     <input class="text-input" id="textInput" type="text" placeholder="上传历史照片/遗址实拍，或输入你想分析的史料问题..." maxlength="500" />
-    <button class="send-btn" id="sendBtn">发送</button>
+    <button class="send-btn" id="sendBtn" data-is-generating="false">发送</button>
   </div>
 
   <div class="resize-handle" id="resizeHandle" title="拖拽缩放"></div>
@@ -2101,6 +2138,7 @@
   function appendUserMessage(text, imageUrl){
     const msg = document.createElement('div');
     msg.className = 'msg user';
+    msg.dataset.useRag = String(ragToggle.checked);
     let inner = '<div class="avatar">🧑</div><div class="bubble">';
     if (imageUrl) inner += '<img class="uploaded-img" src="' + imageUrl + '" />';
     inner += escapeHtml(text || '[图片]') + '</div>';
@@ -2317,7 +2355,7 @@
     'gannan_stories.txt':  { title: '历史纪要 · Stories Record', icon: '📖' }
   };
 
-  function openReader(fileName) {
+  function openReader(fileName, snippet) {
     const meta = shelfMeta[fileName] || { title: '史料阅读', icon: '📖' };
     readerTitle.textContent = meta.title;
     readerIcon.textContent  = meta.icon;
@@ -2348,6 +2386,7 @@
       pre.innerText = content;
       readerBody.innerHTML = '';
       readerBody.appendChild(pre);
+      if (snippet) { setTimeout(function(){ locateInReader(pre, snippet); }, 60); }
     })
     .catch(err => {
       readerBody.innerHTML = '<div class="reader-error"><div class="reader-error-icon">⚠️</div>' + escapeHtml(err.message || '加载失败') + '</div>';
@@ -2375,6 +2414,218 @@
       else if (gameDialog.classList.contains('show')) closeDialog();
     }
   });
+
+  /* ================= 一键溯源 ================= */
+  const TRACE_API = '/api/knowledge/trace';
+
+  function clearTraceHighlight() {
+    document.querySelectorAll('#readerBody .trace-highlight').forEach(el => {
+      const parent = el.parentNode;
+      if (!parent) return;
+      parent.replaceChild(document.createTextNode(el.textContent), el);
+      parent.normalize();
+    });
+  }
+
+  function locateInReader(pre, snippet) {
+    if (!pre || !snippet) return;
+    clearTraceHighlight();
+    const fullText = pre.textContent || '';
+    if (!fullText) return;
+
+    let anchor = '';
+    const titleMatch = /【[^】]{1,40}】/.exec(snippet);
+    if (titleMatch) {
+      anchor = titleMatch[0];
+    } else {
+      anchor = snippet.replace(/\s/g, '').slice(0, 18);
+    }
+    if (!anchor) return;
+
+    let idx = -1;
+    if (titleMatch) {
+      idx = fullText.indexOf(anchor);
+    } else {
+      const fullClean = fullText.replace(/\s/g, '');
+      const cleanIdx = fullClean.indexOf(anchor);
+      if (cleanIdx >= 0) {
+        let count = 0;
+        for (let i = 0; i < fullText.length; i++) {
+          if (/\s/.test(fullText[i])) continue;
+          if (count === cleanIdx) { idx = i; break; }
+          count++;
+        }
+      }
+    }
+    if (idx < 0) { toast('未在史料中定位到对应片段', 'info'); return; }
+
+    let node = pre.firstChild;
+    let offset = idx;
+    while (node) {
+      if (node.nodeType === 3) {
+        const len = node.textContent.length;
+        if (offset < len) break;
+        offset -= len;
+      }
+      node = node.nextSibling;
+    }
+    if (!node || node.nodeType !== 3) { toast('定位失败', 'info'); return; }
+
+    const anchorLen = Math.min(anchor.length, node.textContent.length - offset);
+    if (anchorLen <= 0) return;
+    const range = document.createRange();
+    range.setStart(node, offset);
+    range.setEnd(node, offset + anchorLen);
+
+    const readerBodyEl = document.getElementById('readerBody');
+    const rbRect = readerBodyEl.getBoundingClientRect();
+    const rect = range.getBoundingClientRect();
+    readerBodyEl.scrollTop += (rect.top - rbRect.top) - 90;
+
+    try {
+      const mark = document.createElement('span');
+      mark.className = 'trace-highlight';
+      range.surroundContents(mark);
+    } catch (e) {
+      const mark = document.createElement('span');
+      mark.className = 'trace-highlight';
+      mark.textContent = anchor;
+      range.deleteContents();
+      range.insertNode(mark);
+    }
+  }
+
+  function flashShelfBook(fileName) {
+    const book = document.querySelector('.shelf-book[data-file="' + CSS.escape(fileName) + '"]');
+    if (!book) return;
+    book.classList.remove('trace-flash');
+    void book.offsetWidth;
+    book.classList.add('trace-flash');
+    setTimeout(() => book.classList.remove('trace-flash'), 3000);
+  }
+
+  function findUserMsgBefore(msgEl) {
+    let prev = msgEl.previousElementSibling;
+    while (prev) {
+      if (prev.classList && prev.classList.contains('user')) {
+        const b = prev.querySelector('.bubble');
+        if (b && b.textContent.trim()) return prev;
+      }
+      prev = prev.previousElementSibling;
+    }
+    return null;
+  }
+
+  function findUserQuestionBefore(msgEl) {
+    const userMsg = findUserMsgBefore(msgEl);
+    if (!userMsg) return '';
+    const b = userMsg.querySelector('.bubble');
+    return b ? b.textContent.trim() : '';
+  }
+
+  function normalizeTraceQuery(q) {
+    if (!q) return '';
+    return q.replace(/\[图片\]/g, '').replace(/\s+/g, ' ').trim();
+  }
+
+  function extractTraceQueryFromAnswer(ans) {
+    if (!ans) return '';
+    const m = /【[^】]{2,40}】|《[^》]{2,40}》/.exec(ans);
+    if (m) return m[0].replace(/[【】《》]/g, '');
+    return normalizeTraceQuery(ans).slice(0, 150);
+  }
+
+  async function doTrace(msgEl, btn) {
+    let query = normalizeTraceQuery(findUserQuestionBefore(msgEl));
+    if (!query) {
+      const b = msgEl.querySelector('.bubble');
+      const ans = b ? b.textContent.trim() : '';
+      query = extractTraceQueryFromAnswer(ans);
+    }
+    if (!query) { toast('未找到可溯源的问题', 'error'); return; }
+
+    btn.disabled = true;
+    const oldHtml = btn.innerHTML;
+    btn.innerHTML = '溯源中...';
+    try {
+      const list = await $api.get(TRACE_API + '?query=' + encodeURIComponent(query));
+      if (!list || !list.length) { toast('未检索到可溯源的史料依据', 'info'); return; }
+      const top = list[0];
+      openReader(top.fileName, top.snippet);
+      flashShelfBook(top.fileName);
+    } catch (e) {
+      toast(e.message || '溯源失败', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = oldHtml;
+    }
+  }
+
+  function isPlaceholderOrError(text) {
+    if (!text) return true;
+    // 1) 错误 / 占位提示
+    const errorPatterns = ['遇到了点问题', '请稍后再试', '登录已失效', '重新登录', '连接出错', '请求失败', '未能看清', '正在加载', '加载失败'];
+    for (let i = 0; i < errorPatterns.length; i++) {
+      if (text.indexOf(errorPatterns[i]) !== -1) return true;
+    }
+    // 2) 拒绝回答 / 查不到相关史料：在回答头部出现的明确拒绝句式
+    const head = text.slice(0, 80);
+    const refusePatterns = [
+      '无法回答', '不能回答', '无法提供', '不能提供', '无法确认', '不能确认',
+      '没有找到', '没有相关', '未找到', '未收录', '查不到', '知识库中没有',
+      '不能透露', '无可奉告', '我无法', '无法判断', '不能判断',
+      '我不清楚', '不了解', '不知道', '超出我的知识', '暂无相关'
+    ];
+    for (let i = 0; i < refusePatterns.length; i++) {
+      if (head.indexOf(refusePatterns[i]) !== -1) return true;
+    }
+    // 3) 以“抱歉/对不起”开头且内容很短的拒绝（正常回答通常较长，避免误伤）
+    if (text.length < 40) {
+      const sorryPatterns = ['抱歉', '对不起', '不好意思'];
+      const head12 = text.slice(0, 12);
+      for (let i = 0; i < sorryPatterns.length; i++) {
+        if (head12.indexOf(sorryPatterns[i]) !== -1) return true;
+      }
+    }
+    return false;
+  }
+
+  function ensureTraceButtons() {
+    if (typeof isStreaming !== 'undefined' && isStreaming) return;
+    const botMsgs = document.querySelectorAll('#chatLog .msg.bot');
+    botMsgs.forEach(msgEl => {
+      const bubble = msgEl.querySelector('.bubble');
+      if (!bubble) return;
+      if (typeof currentBotBubble !== 'undefined' && bubble === currentBotBubble) return;
+      if (bubble.querySelector('.streaming-cursor')) return;
+      if (bubble.querySelector('.thinking')) return;
+      if (bubble.querySelector('.trace-btn')) return;
+      const userMsg = findUserMsgBefore(msgEl);
+      if (!userMsg) return;
+      // 这一轮未开启史料库（RAG），回答不基于史料，不提供溯源
+      if (userMsg.dataset.useRag === 'false') return;
+      const txt = bubble.textContent.trim();
+      if (!txt || isPlaceholderOrError(txt)) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'trace-btn';
+      btn.innerHTML = '🔍 一键溯源';
+      btn.addEventListener('click', () => doTrace(msgEl, btn));
+      bubble.appendChild(btn);
+    });
+  }
+
+  let traceObserverTimer = null;
+  const traceObserver = new MutationObserver(() => {
+    if (typeof isStreaming !== 'undefined' && isStreaming) return;
+    if (traceObserverTimer) return;
+    traceObserverTimer = setTimeout(() => {
+      traceObserverTimer = null;
+      ensureTraceButtons();
+    }, 300);
+  });
+  if (chatLog) traceObserver.observe(chatLog, { childList: true, subtree: true });
+  ensureTraceButtons();
 })();
 </script>
 </body>
